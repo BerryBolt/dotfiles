@@ -2,11 +2,11 @@
 
 Chezmoi manages the update script and registers `update-agent-clis` in Hermes on every apply. Hermes runs it daily at 03:00 in its scheduler timezone, without a model call.
 
-The script uses Omarchy's launchers to register missing tools, then runs `mise upgrade --yes --global --no-prune codex claude`. It follows `latest` and sets the minimum release age to zero, matching Omarchy 4.0.6's launchers. Review that choice when Omarchy changes its launcher policy.
+The script uses Omarchy's launchers to register missing tools, then runs `mise upgrade --yes --global --no-prune codex claude copilot`. It follows `latest` and sets the minimum release age to zero, matching Omarchy 4.0.6's launchers. Review that choice when Omarchy changes its launcher policy.
 
-After both version checks pass, `mise prune --yes --tools codex claude` removes unused installations of these two tools. Mise retains versions used by running processes or tracked configurations. The job does not restart services. New CLI processes use the updated versions.
+After all three version checks pass, `mise prune --yes --tools codex claude copilot` removes unused installations of these three tools. Mise retains versions used by running processes or tracked configurations. The job does not restart services. New CLI processes use the updated versions.
 
-The first successful check sends both versions to Telegram. Later checks send a message only when the versions change. Failed checks exit nonzero and identify the failed step. The full command output stays in the local log. A stopped Hermes gateway cannot run the job or send notices.
+The first successful check sends all three versions to Telegram. Later checks send a message only when the versions change. Failed checks exit nonzero and identify the failed step. The full command output stays in the local log. A stopped Hermes gateway cannot run the job or send notices.
 
 ## Check an update
 
@@ -26,3 +26,24 @@ Every successful check advances the saved versions, including direct checks. The
 Reapply restores the script and corrects the job's schedule and delivery settings. It preserves an intentional pause and stops if duplicate jobs exist. To resume a paused job, use its ID from `hermes cron list` with `hermes cron resume <job-id>`.
 
 After a failed check, read the log, fix the reported cause, and request another check. Do not run another installer or change CLI version declarations outside Omarchy's route. See the [dependency policy](../policies/dependencies.md).
+
+## Weekly maintenance
+
+Enroll only one workstation that publishes to the default branch. With `chezmoi edit-config`, set `agent_maintenance = true` under `[data]`. Review `chezmoi-with-op diff` locally and run `chezmoi-with-op apply`. To disable future runs, set the value to `false` and reapply. The default is off.
+
+The [timer](../home/dot_config/systemd/user/agent-maintenance.timer) runs on Sunday at 04:00 local time. A missed run starts when the user manager resumes. The [service](../home/dot_config/systemd/user/agent-maintenance.service) uses the default source checkout. It requires the standalone Browser Use installation under `~/.hermes/bin` and ShellCheck 0.11.0 under mise. Hermes manages its own browser engine separately.
+
+- Check the schedule with `systemctl --user list-timers agent-maintenance.timer`.
+- Check releases and activity without installing with `python3 ~/.local/share/chezmoi/scripts/agent-maintenance.py --check`.
+- Start a run with `systemctl --user start agent-maintenance.service`.
+- Read the results with `journalctl --user -u agent-maintenance.service`.
+
+The [updater](../scripts/agent-maintenance.py) checks for stable releases. It waits up to two hours for idle services. It upgrades Browser Use through uv and checks the version. For each new service release, it stops that service, copies its files and updates its pin. It signs the commit locally, applies it and runs [workstation checks](../tests/assertions.sh) with `--maintenance`. These include subscription calls and omit the separate Brave Search API request. Only a passing commit goes to `origin/main`. The updater fetches the destination to verify publication.
+
+Hermes sends changes and failures to the configured Telegram home channel through `hermes send`. This command works without the gateway but requires a working CLI and Telegram connection. Check the journal if delivery fails. A busy timeout defers the update until the next run.
+
+### Recovery
+
+The private directory `~/.local/state/agent-maintenance` holds one backup per service. If set, `XDG_STATE_HOME` replaces `~/.local/state`. The next backup for that service replaces the previous copy. A failed check before publication restores the previous pin and software when the checkout is unchanged and no new work prevents recovery. T3 recovery copies the saved executable back before running `t3 service install --allow-downgrade`. Hermes recovery reinstates the previous code and launchers. Neither path replaces live session databases.
+
+If `pending` remains, inspect the journal, the recorded base commit, the working tree and the remote branch. Resolve the interrupted update before removing that record. A failed push can leave a verified local commit. Follow the [publication policy](../policies/git.md) and check the remote before retrying. Verify both services and run the workstation checks before clearing the record. Keep the backup if a data migration needs manual recovery.

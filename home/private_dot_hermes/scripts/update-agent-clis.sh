@@ -31,21 +31,25 @@ step='starting Codex through Omarchy'
 codex --version
 step='starting Claude through Omarchy'
 claude --version
+step='starting Copilot through Omarchy'
+copilot --version
 # Omarchy 4.0.6 sets this inside each launcher. Child exports do not reach us.
 export MISE_MINIMUM_RELEASE_AGE=0
-step='upgrading Codex and Claude with mise'
-mise upgrade --yes --global --no-prune codex claude
+step='upgrading Codex, Claude and Copilot with mise'
+mise upgrade --yes --global --no-prune codex claude copilot
 
 step='checking the updated Codex version'
 codex_version="$(codex --version)"
 step='checking the updated Claude version'
 claude_version="$(claude --version)"
-versions="$(printf '%s\n%s' "$codex_version" "$claude_version")"
+step='checking the updated Copilot version'
+copilot_version="$(copilot --version)"
+versions="$(printf '%s\n%s\n%s' "$codex_version" "$claude_version" "${copilot_version%%$'\n'*}")"
 printf '%s\n' "$versions"
 
 # Mise retains versions used by running processes or tracked configurations.
-step='removing unused Codex and Claude installations'
-mise prune --yes --tools codex claude
+step='removing unused Codex, Claude and Copilot installations'
+mise prune --yes --tools codex claude copilot
 
 # Compare with the last successful check, including any launcher updates.
 step='saving the successful check'

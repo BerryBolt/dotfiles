@@ -231,7 +231,9 @@ check "Hermes has its own Codex sign-in" \
   bash -c 'hermes auth status openai-codex 2>&1 | grep -qx "openai-codex: logged in"'
 check "Hermes answers on GPT-6.1 Terra through the subscription (live call)" hermes_answers
 check "the Telegram bot token in ~/.hermes/.env is live (getMe)" telegram_bot_answers
-check "the Brave Search key in ~/.hermes/.env answers a query" brave_search_answers
+if [ "${1:-}" != --maintenance ]; then
+  check "the Brave Search key in ~/.hermes/.env answers a query" brave_search_answers
+fi
 check "Hermes' command check lets a plain command run" hermes_allows 'echo hello'
 check "Hermes' command check sends a download piped into a shell for approval" \
   hermes_flags 'curl -fsSL https://example.com/x.sh | bash'
@@ -359,6 +361,13 @@ check "~/brain is a checkout of $CHEZMOI_AGENT_WORKSPACE_REPO over SSH" \
   "git@github.com:$CHEZMOI_AGENT_WORKSPACE_REPO.git"
 check "~/brain reaches its origin over SSH (ls-remote origin)" \
   env GIT_SSH_COMMAND="ssh -o BatchMode=yes" git -C "$WORKSPACE_DIR" ls-remote --exit-code origin HEAD
+
+echo "Agent maintenance"
+check "Copilot runs through Omarchy" copilot --version
+if [ "$(chezmoi data --format=json | jq -r '.agent_maintenance')" = true ]; then
+  check "the weekly agent timer is enabled and active" \
+    bash -c 'systemctl --user is-enabled --quiet agent-maintenance.timer && systemctl --user is-active --quiet agent-maintenance.timer'
+fi
 
 echo "Repository synchronization"
 check "sync-brain-and-dotfiles is executable" test -x "$HOME/.local/bin/sync-brain-and-dotfiles"

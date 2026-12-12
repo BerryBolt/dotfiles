@@ -16,6 +16,7 @@
 {{- $handbook_updater_checkout := or (get . "handbook_updater_checkout") "" -}}
 
 [data]
+  agent_maintenance = {{ get . "agent_maintenance" | default false }}
   agent_name = {{ $agent_name | quote }}
   agent_email = {{ $agent_email | quote }}
   agent_handle_github = {{ $agent_handle_github | quote }}

@@ -6,6 +6,8 @@ Run this procedure from a terminal session on the workstation, such as a T3 Code
 
 The monthly `hermes-release-check` job sends a Telegram notice when the newest stable release differs from the pin. To check now, run `hermes cron run hermes-release-check`.
 
+The [weekly timer](update-agent-clis.md#weekly-maintenance) automates release changes on one enrolled workstation. For manual maintenance, first check that `agent-maintenance.service` is inactive. Inspect any pending update before continuing.
+
 ## Update
 
 Finish these steps within the hour. The unpushed pin commit defers repository synchronization, and an unchanged deferral wakes sync repair after an hour.

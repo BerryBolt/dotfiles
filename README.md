@@ -118,7 +118,9 @@ Run `hermes cron run sync-brain-and-dotfiles` to trigger synchronization through
 
 ## Agent updates
 
-Codex and Claude update daily through mise. Chezmoi manages the script and its Hermes schedule. See [agent CLI updates](runbooks/update-agent-clis.md) for manual checks, logs, and failure recovery.
+Codex, Claude Code and Copilot update daily through mise. Chezmoi manages the script and its Hermes schedule. See [agent CLI updates](runbooks/update-agent-clis.md) for manual checks, logs, and failure recovery.
+
+One enrolled workstation can [update Browser Use, T3 Code and Hermes weekly](runbooks/update-agent-clis.md#weekly-maintenance). The timer runs independently of both services.
 
 Hermes stays at the release that apply script 50 pins. Do not run `hermes update`. A monthly Hermes job sends a Telegram notice when a newer stable release exists. Follow [the Hermes update runbook](runbooks/update-hermes.md) from a terminal session on the workstation.
 

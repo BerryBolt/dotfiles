@@ -1,0 +1,8 @@
+#!/bin/bash
+set -euo pipefail
+systemctl --user daemon-reload
+{{ if (get . "agent_maintenance") -}}
+systemctl --user enable --now agent-maintenance.timer
+{{ else -}}
+systemctl --user disable --now agent-maintenance.timer
+{{ end -}}
