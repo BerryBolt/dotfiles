@@ -7,4 +7,11 @@
 {{- $settings = setValueAtPath "favorites" (list (dict "provider" "codex" "model" "gpt-6.1-sol")) $settings -}}
 {{- /* Lets the owner's T3 Code link this workstation. */ -}}
 {{- $settings = setValueAtPath "linkedEnvironmentsEnabled" true $settings -}}
+{{- /* The open-work routine settles threads after it verifies their outcomes. */ -}}
+{{- $settings = setValueAtPath "sidebarAutoSettleOnMerge" false $settings -}}
+{{- $settings = setValueAtPath "sidebarAutoSettleAfterDays" nil $settings -}}
+{{- range $project := get $settings "projectSettingsOverrides" | default dict -}}
+{{-   $_ := unset $project "sidebarAutoSettleOnMerge" -}}
+{{-   $_ := unset $project "sidebarAutoSettleAfterDays" -}}
+{{- end -}}
 {{ toPrettyJson $settings }}
