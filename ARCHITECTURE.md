@@ -127,6 +127,8 @@ The selected Telegram item can declare an optional `open-work topic ID`. Apply r
 
 Apply script 85 manages the [weekly maintenance timer](runbooks/update-agent-clis.md#weekly-maintenance). Only the workstation with `data.agent_maintenance = true` enables it. The systemd user service runs outside Hermes and T3 Code. It shares the setup lock during each release change and publishes a signed pin only after local checks pass. It keeps recovery copies outside Git and leaves a pending record if recovery or publication needs inspection.
 
+The same enrollment enables a [quarter-hourly check](runbooks/update-agent-clis.md#missed-run-alerts) of both schedules. It sends one Honeybadger check-in using a URL from 1Password. Honeybadger sends missed and resumed alerts independently of the workstation.
+
 An optional `handbook_updater_checkout` data value registers a repository-owned release check. Dotfiles manages its Hermes script wrapper and job registration. An empty value leaves the integration unconfigured. See [scheduled handbook release](runbooks/handbook-release.md).
 
 ## Validation

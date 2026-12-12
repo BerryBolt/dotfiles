@@ -2,7 +2,7 @@
 set -euo pipefail
 systemctl --user daemon-reload
 {{ if (get . "agent_maintenance") -}}
-systemctl --user enable --now agent-maintenance.timer
+systemctl --user enable --now agent-maintenance.timer agent-heartbeat.timer
 {{ else -}}
-systemctl --user disable --now agent-maintenance.timer
+systemctl --user disable --now agent-maintenance.timer agent-heartbeat.timer
 {{ end -}}

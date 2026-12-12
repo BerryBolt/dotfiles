@@ -29,7 +29,7 @@ After a failed check, read the log, fix the reported cause, and request another 
 
 ## Weekly maintenance
 
-Enroll only one workstation that publishes to the default branch. With `chezmoi edit-config`, set `agent_maintenance = true` under `[data]`. Review `chezmoi-with-op diff` locally and run `chezmoi-with-op apply`. To disable future runs, set the value to `false` and reapply. The default is off.
+Before enrollment, [configure the external check-in](#missed-run-alerts). Enroll only one workstation that publishes to the default branch. With `chezmoi edit-config`, set `agent_maintenance = true` under `[data]`. Review `chezmoi-with-op diff` locally and run `chezmoi-with-op apply`. To disable future runs, set the value to `false` and reapply. The default is off.
 
 The [timer](../home/dot_config/systemd/user/agent-maintenance.timer) runs on Sunday at 04:00 local time. A missed run starts when the user manager resumes. The [service](../home/dot_config/systemd/user/agent-maintenance.service) uses the default source checkout. It requires the standalone Browser Use installation under `~/.hermes/bin` and ShellCheck 0.11.0 under mise. Hermes manages its own browser engine separately.
 
@@ -41,6 +41,23 @@ The [timer](../home/dot_config/systemd/user/agent-maintenance.timer) runs on Sun
 The [updater](../scripts/agent-maintenance.py) checks for stable releases. It waits up to two hours for idle services. It upgrades Browser Use through uv and checks the version. For each new service release, it stops that service, copies its files and updates its pin. It signs the commit locally, applies it and runs [workstation checks](../tests/assertions.sh) with `--maintenance`. These include subscription calls and omit the separate Brave Search API request. Only a passing commit goes to `origin/main`. The updater fetches the destination to verify publication.
 
 Hermes sends changes and failures to the configured Telegram home channel through `hermes send`. This command works without the gateway but requires a working CLI and Telegram connection. Check the journal if delivery fails. A busy timeout defers the update until the next run.
+
+### Missed run alerts
+
+The [heartbeat timer](../home/dot_config/systemd/user/agent-heartbeat.timer) runs every 15 minutes. The [health check](../scripts/agent-heartbeat.py) reports to Honeybadger only when both schedules pass. A single missed check-in covers either schedule, a stopped heartbeat timer or an offline workstation.
+
+1. Sign in to [Honeybadger](https://app.honeybadger.io/) with the agent's `Honeybadger` Login in 1Password.
+2. Open the maintenance project and select **Check-Ins**.
+3. Create one simple check-in with a 30-minute report period and 15 minutes of grace.
+4. Store its reporting URL in the `credential` field of `Honeybadger - Maintenance check-in` in the agent's vault. Use an API Credential linked to the Login. Keep the URL out of Git.
+5. In **Settings**, open **Alerts & integrations**. Enable missing and reporting events for the agent and a confirmed external recipient.
+6. After enrollment, run `systemctl --user start agent-heartbeat.service`. Verify the last check-in in Honeybadger.
+
+The daily job must finish by 04:00 local time. The check reads Hermes' job record, so running the shell script directly does not satisfy it. A stopped gateway, paused job or failed result stops reporting.
+
+The weekly job must finish by Sunday at 08:00 local time. The check uses the persistent timer's last trigger and the success file that systemd writes after the service exits successfully. The first deadline applies after enrollment. An inactive timer or failed service stops reporting immediately.
+
+Honeybadger alerts after 45 minutes without a report and sends a recovery notice when reporting resumes. Inspect `journalctl --user -u agent-heartbeat.service` for the specific failure. Check both timers with `systemctl --user list-timers 'agent-*'`. After fixing the cause, run the failed job again and verify reporting. A vault or network failure also prevents check-ins.
 
 ### Recovery
 
