@@ -364,11 +364,25 @@ check "~/brain is a checkout of $CHEZMOI_AGENT_WORKSPACE_REPO over SSH" \
 check "~/brain reaches its origin over SSH (ls-remote origin)" \
   env GIT_SSH_COMMAND="ssh -o BatchMode=yes" git -C "$WORKSPACE_DIR" ls-remote --exit-code origin HEAD
 
+# The weekly updater asks the running gateway for its live work, because
+# gateway_state.json can keep a stale count after a cron job ends.
+gateway_reports_work() {
+  hermes-python "$HOME/.hermes" 2>/dev/null <<'PY' |
+import json, sys
+from pathlib import Path
+from gateway.control_socket import query_gateway_control
+print(json.dumps(query_gateway_control(Path(sys.argv[1]), "active-work", timeout=10)))
+PY
+    jq -e --argjson pid "$(systemctl --user show hermes-gateway.service --property=MainPID --value)" \
+      '.pid == $pid and (.active_agents | type) == "number" and (.active_work | type) == "array"' >/dev/null
+}
+
 echo "Agent maintenance"
 check "Copilot runs through Omarchy" copilot --version
 if [ "$(chezmoi data --format=json | jq -r '.agent_maintenance')" = true ]; then
   check "the weekly agent timer is enabled and active" \
     bash -c 'systemctl --user is-enabled --quiet agent-maintenance.timer && systemctl --user is-active --quiet agent-maintenance.timer'
+  check "the Hermes gateway reports its live work to the weekly updater" gateway_reports_work
 fi
 
 echo "Repository synchronization"
