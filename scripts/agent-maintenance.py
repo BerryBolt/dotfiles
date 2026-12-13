@@ -102,8 +102,21 @@ def t3_idle():
     return not active
 
 
+def busy():
+    return [tool for tool, check in (("Hermes", gateway_idle), ("T3", t3_idle)) if not check()]
+
+
 def idle():
-    return gateway_idle() and t3_idle()
+    return not busy()
+
+
+def wait_idle():
+    # No time limit: the heartbeat reports a run still waiting at Sunday 08:00 as overdue.
+    waiting = busy()
+    if waiting:
+        print(f"Waiting for idle {' and '.join(waiting)}. Checking every five minutes.")
+        while busy():
+            time.sleep(300)
 
 
 def release(tool):
@@ -288,7 +301,6 @@ def main():
         with (SYNC / "run.lock").open("a") as sync:
             fcntl.flock(sync, fcntl.LOCK_EX)
             preflight()
-            initial = git("rev-parse", "HEAD")
         changes = {tool: release(tool) for tool in UNITS}
         print("Releases:", {t: c[0] if c else "current" for t, c in changes.items()})
         if args.check:
@@ -296,25 +308,21 @@ def main():
             return
         notices = []
         try:
-            deadline = time.monotonic() + 7200
-            while not idle():
-                require(time.monotonic() < deadline, "workstation still busy")
-                time.sleep(300)
+            wait_idle()
             result = browser()
             if result:
                 notices.append(result)
-            for tool, change in changes.items():
-                if not change:
+            for tool in UNITS:
+                if not changes[tool]:
                     continue
-                while not idle():
-                    require(time.monotonic() < deadline, "workstation still busy")
-                    time.sleep(300)
+                wait_idle()
                 with (SYNC / "run.lock").open("a") as sync:
                     fcntl.flock(sync, fcntl.LOCK_EX)
                     data = preflight()
-                    clean(initial)
-                    notices.append(update(tool, change, data))
-                    initial = git("rev-parse", "HEAD")
+                    # Setup sync can apply other commits during the wait, so read the pin again.
+                    change = release(tool)
+                    if change:
+                        notices.append(update(tool, change, data))
         finally:
             if notices:
                 run("hermes", "send", "--to", "telegram", "Updated " + ", ".join(notices))
@@ -327,5 +335,5 @@ if __name__ == "__main__":
     except Exception:
         if "--check" not in sys.argv:
             run("hermes", "send", "--to", "telegram",
-                "Agent maintenance failed or deferred. Check journalctl --user -u agent-maintenance.service and the local checkout before retrying.")
+                "Agent maintenance failed. Check journalctl --user -u agent-maintenance.service and the local checkout before retrying.")
         raise

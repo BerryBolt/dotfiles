@@ -5,5 +5,7 @@ Description=Update local agent tools and verify the services
 Type=oneshot
 Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin
 UnsetEnvironment=OP_SERVICE_ACCOUNT_TOKEN OP_VAULT OP_FORMAT CODEX_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN
-ExecStart=/usr/bin/python3 %h/.local/share/chezmoi/scripts/agent-maintenance.py
+ExecStart=/usr/bin/python3 -u %h/.local/share/chezmoi/scripts/agent-maintenance.py
 ExecStartPost=/usr/bin/touch %S/agent-maintenance/weekly-success
+# The updater waits for idle services with no time limit.
+TimeoutStartSec=infinity
