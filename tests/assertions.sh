@@ -16,6 +16,11 @@
 
 set -euo pipefail
 
+scheduled_work="$(dirname "$0")/scheduled-work.sh"
+if [[ ${1:-} = --scheduled-work ]]; then
+  exec bash "$scheduled_work" upgrade
+fi
+
 : "${CHEZMOI_AGENT_EMAIL:?set CHEZMOI_AGENT_EMAIL}"
 : "${CHEZMOI_AGENT_HANDLE_GITHUB:?set CHEZMOI_AGENT_HANDLE_GITHUB}"
 : "${CHEZMOI_AGENT_WORKSPACE_REPO:?set CHEZMOI_AGENT_WORKSPACE_REPO}"
@@ -376,6 +381,8 @@ PY
     jq -e --argjson pid "$(systemctl --user show hermes-gateway.service --property=MainPID --value)" \
       '.pid == $pid and (.active_agents | type) == "number" and (.active_work | type) == "array"' >/dev/null
 }
+
+check "scheduled work survives upgrade under the Hermes cron policy" bash "$scheduled_work" upgrade
 
 echo "Agent maintenance"
 check "Copilot runs through Omarchy" copilot --version
