@@ -123,6 +123,8 @@ Apply script 83 registers a daily CLI update without a model call. Chezmoi owns 
 
 Apply script 84 registers the `open-work` job every ten minutes. Its pre-check script lists the agent's open pull requests and unsettled T3 Code threads, and wakes the agent only when one needs attention. It reads T3 Code through the `t3-code` MCP server that the Hermes config declares. The agent approves that server's OAuth token, which lasts 30 days. See [T3 Code MCP for Hermes](runbooks/t3-mcp.md).
 
+[Scheduled work recovery](runbooks/scheduled-work.md) keeps blocker conditions, owner decisions and claims in private runtime state. The pre-check compares registered conditions before the daily reminder. A claim checks the live thread under the state lock. For durable notes, `brain-proposal` prepares an isolated checkout and checks one signed commit. The agent submits the explicit branch push through Hermes. The synchronizer never publishes pending work.
+
 The selected Telegram item can declare an optional `open-work topic ID`. Apply renders it into the private Hermes `.env`, and script 84 registers delivery to that topic in the owner's home chat. Reapply and a fresh registration restore the same route from 1Password. An absent or empty field selects default Telegram delivery, and an invalid topic ID stops apply.
 
 Apply script 85 manages the [weekly maintenance timer](runbooks/update-agent-clis.md#weekly-maintenance). Only the workstation with `data.agent_maintenance = true` enables it. The systemd user service runs outside Hermes and T3 Code. It shares the setup lock during each release change and publishes a signed pin only after local checks pass. It keeps recovery copies outside Git and leaves a pending record if recovery or publication needs inspection.

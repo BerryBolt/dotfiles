@@ -22,6 +22,9 @@ import fcntl
 import hashlib
 import json
 import os
+from functools import lru_cache
+from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -140,8 +143,7 @@ def thread_items(token):
     items = {}
     for thread in threads:
         snoozed_until = thread.get("snoozedUntil")
-        if thread.get("snoozed") and (not snoozed_until or iso_age_hours(snoozed_until) < 0):
-            continue
+        snoozed = thread.get("snoozed") and (not snoozed_until or iso_age_hours(snoozed_until) < 0)
         status = thread["status"]
         prs = sorted([link["url"], link["state"], link["watching"]]
                      for link in thread.get("pullRequests") or [])
@@ -150,21 +152,30 @@ def thread_items(token):
             "id": thread["threadId"],
             "title": thread["title"],
             "status": status,
+            "threadLink": thread.get("link"),
+            "busy": bool(thread.get("activeRunId") or thread.get("blockedOnThreadWait")
+                         or thread.get("pendingBackgroundTasks") or thread.get("pendingRequestCount")),
             "createdBy": thread.get("createdBy"),
             "parent": thread.get("parentThreadId"),
             "pullRequests": ", ".join(f"{url} ({state})" for url, state, _ in prs) or None,
             "latestRunId": thread.get("latestRunId"),
             "updatedAt": thread["updatedAt"],
         }
-        if status in ACTIVE:
-            if iso_age_hours(thread["updatedAt"]) < STALL_HOURS:
-                continue
+        if snoozed:
+            detail["snoozed"] = True
+            fingerprint = None
+        elif status in ACTIVE and iso_age_hours(thread["updatedAt"]) < STALL_HOURS:
+            detail["active"] = True
+            fingerprint = None
+        elif status in ACTIVE:
             detail["reason"] = f"{status} with no update for {STALL_HOURS}+ hours"
             fingerprint = ["stalled", thread["updatedAt"]]
         else:
             detail["reason"] = f"{status} and not settled"
             pending = sorted(thread.get("pendingBackgroundTasks") or [], key=lambda task: task["taskId"])
             fingerprint = [status, detail["latestRunId"], detail["updatedAt"], prs, pending]
+            if detail["busy"]:
+                fingerprint.append("busy")
         items["t3:" + thread["threadId"]] = (fingerprint, detail)
     return items
 
@@ -358,22 +369,175 @@ def write_state(state):
     os.replace(STATE + ".tmp", STATE)
 
 
-def keep_open(thread_id, decision_token, reason):
-    state = read_state()
-    item = state.get("t3:" + thread_id, {})
-    if not decision_token or item.get("decisionToken") != decision_token:
-        sys.exit("The open-work decision is stale. Use the token from the latest listing for this thread.")
-    if not reason.strip():
-        sys.exit("State why this thread must stay open.")
-    item["keepOpenReason"] = reason.strip()
+@lru_cache(maxsize=None)
+def effective_stages(directory):
+    """Ask the enrolled project's handbook for the live default branch permissions."""
+    root = Path(run("git", "-C", str(directory), "rev-parse", "--show-toplevel").strip())
+    relative = directory.relative_to(root)
+
+    def read(*args):
+        result = subprocess.run(args, cwd=root, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+        if result.returncode:
+            raise SourceError("handbook read failed")
+        return json.loads(result.stdout)
+
+    package = Path(read("./handbook", "info", "--format", "json")["handbook_source_root"])
+    reader = package / "scripts/read-stage-permissions.py"
+    contexts = read("python3", str(reader), "--path", str(relative))["contexts"]
+    if directory == root:
+        contexts = {"/": contexts["/"]}
+    if not contexts:
+        raise SourceError("missing stage context")
+    # Commit IDs and the files that supplied inherited values are not permissions.
+    return {path: {name: [stage["mode"], stage["guidance"]]
+                   for name, stage in context["stages"].items()}
+            for path, context in contexts.items()}
+
+
+def decision_key(value):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,79}", value):
+        raise argparse.ArgumentTypeError("use a short lowercase decision key")
+    return value
+
+
+def policy_path(value):
+    path = Path(value)
+    if (path.parts[:1] != ("policies",) or ".." in path.parts or
+            path.suffix not in {".md", ".json"}):
+        raise argparse.ArgumentTypeError("use a policy path relative to the workspace")
+    return str(path)
+
+
+def stage_path(value):
+    path = Path(value)
+    if not path.is_absolute() or not path.is_dir():
+        raise argparse.ArgumentTypeError("use an absolute project directory")
+    return str(path.resolve())
+
+
+def policy_version(name):
+    root = Path.home() / "brain/policies"
+    path = root.parent / policy_path(name)
+    if not path.resolve().is_relative_to(root.resolve()):
+        raise ValueError("policy outside workspace")
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except FileNotFoundError:
+        return None
+
+
+def credential_versions(selectors):
+    """Read the scoped item index only while a stopped task names a credential."""
+    if not selectors:
+        return {}
+    try:
+        result = subprocess.run(["with-op", "item", "list", "--format=json"],
+                                capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
+        if result.returncode:
+            return None
+        index = json.loads(result.stdout)
+        # Never fetch an item or retain the index, its names or its field values.
+        return {key: digest(sorted([item["id"], item["updated_at"]] for item in index
+                                   if key in (item["id"], item["title"]))) for key in selectors}
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        return None
+
+
+def observe(watch, decisions, credentials, github, previous):
+    """Keep the last good value for any input that could not be read."""
+    current = {}
+    failed = set()
+    for kind, names in watch.items():
+        for name in names:
+            key = kind + ":" + name
+            try:
+                if kind == "policy":
+                    value = policy_version(name)
+                elif kind == "stage":
+                    value = effective_stages(Path(name))
+                elif kind == "credential":
+                    value = credentials[name]
+                elif kind == "decision":
+                    value = decisions.get(name)
+                elif kind == "link":
+                    # Keep the baseline across a failed GitHub source.
+                    if name not in github:
+                        if key in previous:
+                            current[key] = previous[key]
+                        continue
+                    value = github[name]
+                else:
+                    raise ValueError("unknown condition")
+                current[key] = digest(value)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, SourceError, subprocess.SubprocessError):
+                failed.add(kind)
+                if key in previous:
+                    current[key] = previous[key]
+    return current, failed
+
+
+def matching_records(state, query):
+    for key, entry in state.items():
+        if not key.startswith("t3:"):
+            continue
+        watch = entry.get("watch", {})
+        if query in [key[3:], entry.get("threadLink"), *watch.get("decision", []), *watch.get("link", [])]:
+            yield {"threadId": key[3:], "threadLink": entry.get("threadLink"),
+                   "reason": entry.get("keepOpenReason") or entry.get("previousReason"), "conditions": watch,
+                   "decisions": {name: state.get("_decisions", {}).get(name)
+                                 for name in watch.get("decision", [])},
+                   "claimed": "claimedRun" in entry, "decisionToken": entry.get("decisionToken")}
+
+
+def claim(item, live):
+    if "claimedRun" in item:
+        sys.exit("Already claimed. Check the thread for receipt.")
+    if not live or not eligible(live[1]) or live[0] != item["fingerprint"]:
+        sys.exit("Thread changed or busy. Wait for the next check.")
+    item["claimedRun"] = live[1]["latestRunId"]
+    item["keepOpenReason"] = "Claimed. Check for receipt before taking further action."
+
+
+def update_thread(args, state):
+    thread_id, token, *reason = args.keep_open or args.claim
+    key = "t3:" + thread_id
+    item = state.get(key, {})
+    if not token or item.get("decisionToken") != token or item.get("inactive"):
+        sys.exit("Stale decision. Use the latest stopped thread listing.")
+    if args.claim:
+        with open(TOKEN) as stream:
+            live = thread_items(json.load(stream)["access_token"]).get(key)
+        claim(item, live)
+    else:
+        if not reason[0].strip():
+            sys.exit("State why this thread must stay open.")
+        watch = item.get("watch", {}).copy()
+        for kind in ("policy", "stage", "credential", "decision", "link"):
+            names = getattr(args, kind)
+            if names:
+                watch[kind] = sorted(set(names))
+        watch["policy"] = sorted(set(watch.get("policy", [])) | {"policies/autonomy.md"})
+        old = item.get("observed", {})
+        github = {k.split(":", 1)[1]: v["fingerprint"] for k, v in state.items()
+                  if k.startswith(("issue:", "pr:", "assigned-pr:"))}
+        observed, _ = observe(watch, state.get("_decisions", {}),
+                              credential_versions(watch.get("credential")), github, old)
+        # A decision entered while the agent was working still needs a check.
+        item.update(keepOpenReason=reason[0].strip(), watch=watch,
+                    observed={key: old.get(key, value) for key, value in observed.items()})
     write_state(state)
+
+
+def eligible(detail):
+    return (detail["status"] not in ACTIVE | {"waiting"}
+            and not detail.get("busy") and not detail.get("snoozed"))
 
 
 def scan():
     previous = read_state()
     meta = previous.pop("_meta", {})
+    decisions = previous.pop("_decisions", {})
     failures = meta.get("sourceFailures", {})
-
     try:
         token_file = json.load(open(TOKEN))
     except FileNotFoundError:
@@ -393,7 +557,7 @@ def scan():
         try:
             items.update(collect())
             failures.pop(name, None)
-        except SourceError as error:
+        except (SourceError, OSError) as error:
             failed_sources.add(name)
             count = failures.get(name, {}).get("count", 0) + 1
             failures[name] = {"count": count, "error": str(error)}
@@ -403,6 +567,10 @@ def scan():
                     "reason": f"failed {count} runs in a row: {error}",
                 })
 
+    evaluate(previous, meta, decisions, items, failed_sources, failures)
+
+
+def evaluate(previous, meta, decisions, items, failed_sources, failures):
     now = time.time()
     retry = set()
     retries = meta.get("agentRetries", 0)
@@ -423,11 +591,45 @@ def scan():
             if key in retry:
                 last["retryAfterRecovery"] = True
             state[key] = last
+
+    github = {k.split(":", 1)[1]: v[0] for k, v in items.items()
+              if k.startswith(("issue:", "pr:", "assigned-pr:"))}
+    selectors = {name for key, (_, detail) in items.items() if key.startswith("t3:") and eligible(detail)
+                 for name in previous.get(key, {}).get("watch", {}).get("credential", [])}
+    credentials = credential_versions(selectors)
+    unavailable = set()
     for key, (fingerprint, detail) in items.items():
         last = previous.get(key)
-        needs_decision = detail["kind"] == "t3-thread" and detail["status"] not in ACTIVE | {"waiting"}
-        if last is None or last["fingerprint"] != fingerprint:
+        thread = detail["kind"] == "t3-thread"
+        if thread and (detail.get("snoozed") or detail.get("active")):
+            if last:
+                state[key] = dict(last, inactive=True)
+            continue
+        needs_decision = thread and eligible(detail)
+        changed = set()
+        entry = {}
+        if thread and last:
+            for field in ("watch", "observed", "previousReason", "claimedRun", "threadLink"):
+                if field in last:
+                    entry[field] = last[field]
+            if last.get("keepOpenReason"):
+                entry["previousReason"] = last["keepOpenReason"]
+            if last.get("claimedRun") != detail["latestRunId"]:
+                entry.pop("claimedRun", None)
+            if needs_decision and "keepOpenReason" in last and "watch" not in last:
+                # Upgrade parked decisions once, even within their 24-hour interval.
+                entry["watch"] = {"policy": ["policies/autonomy.md"]}
+                changed.add("registration")
+            if needs_decision and "watch" in entry:
+                old = entry.get("observed", {})
+                observed, failed = observe(entry["watch"], decisions, credentials, github, old)
+                unavailable.update(failed)
+                changed.update(k.partition(":")[0] for k, v in observed.items() if old.get(k) != v)
+                entry["observed"] = observed
+        if last is None or last["fingerprint"] != fingerprint or last.get("inactive"):
             detail["change"] = "new" if last is None else "changed"
+        elif changed:
+            detail["change"] = "recheck blocked work"
         elif (key in retry or last.get("retryAfterRecovery")) and not last.get("keepOpenReason"):
             detail["change"] = "retry: the previous wake has no successful completion"
         elif needs_decision and not last.get("keepOpenReason") and now - last["woke"] >= DECISION_MINUTES * 60:
@@ -437,16 +639,29 @@ def scan():
         else:
             state[key] = last
             continue
-        entry = {"fingerprint": fingerprint, "woke": now}
+        entry.update(fingerprint=fingerprint, woke=now)
+        if thread:
+            entry["threadLink"] = detail.get("threadLink") or entry.get("threadLink")
+        if changed:
+            detail["changedConditions"] = sorted(changed)
         if needs_decision:
-            entry["decisionToken"] = detail["decisionToken"] = digest([key, fingerprint, now])
-            if last and last.get("keepOpenReason"):
-                detail["previousKeepOpenReason"] = last["keepOpenReason"]
+            if "claimedRun" in entry:
+                detail["alreadyClaimed"] = True
+                entry["keepOpenReason"] = entry["previousReason"]
+            else:
+                entry["decisionToken"] = detail["decisionToken"] = digest([key, fingerprint, now])
+            if entry.get("previousReason"):
+                detail["previousKeepOpenReason"] = entry["previousReason"]
         state[key] = entry
         wake.append(detail)
 
+    if unavailable and sorted(unavailable) != meta.get("unavailable"):
+        wake.append({"kind": "maintenance", "id": "blocked work",
+                     "reason": "Could not check " + ", ".join(sorted(unavailable))})
+
     woken = [key for key, value in state.items() if value.get("woke") == now]
-    state["_meta"] = {"sourceFailures": failures, "lastWake": woken,
+    state["_decisions"] = decisions
+    state["_meta"] = {"sourceFailures": failures, "lastWake": woken, "unavailable": sorted(unavailable),
                       "agentRetries": retries if woken else 0}
     if "last_run_at" in job:
         state["_meta"]["completionBeforeWake"] = completed
@@ -461,13 +676,37 @@ def scan():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--keep-open", nargs=3, metavar=("THREAD_ID", "DECISION_TOKEN", "REASON"))
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--keep-open", nargs=3, metavar=("THREAD_ID", "DECISION_TOKEN", "REASON"))
+    action.add_argument("--claim", nargs=2, metavar=("THREAD_ID", "DECISION_TOKEN"))
+    action.add_argument("--record-decision", nargs=2, metavar=("KEY", "REFERENCE"))
+    action.add_argument("--find", metavar="URL_OR_KEY")
+    action.add_argument("--show", metavar="THREAD_ID")
+    parser.add_argument("--policy", action="append", type=policy_path)
+    parser.add_argument("--stage", action="append", type=stage_path)
+    parser.add_argument("--credential", action="append")
+    parser.add_argument("--decision", action="append", type=decision_key)
+    parser.add_argument("--link", action="append")
     args = parser.parse_args()
+    if not args.keep_open and any((args.policy, args.stage, args.credential, args.decision, args.link)):
+        parser.error("use conditions with --keep-open")
+    os.umask(0o077)
     os.makedirs(os.path.dirname(STATE), exist_ok=True)
     with open(STATE + ".lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if args.keep_open:
-            keep_open(*args.keep_open)
+        if args.keep_open or args.claim:
+            update_thread(args, read_state())
+        elif args.record_decision:
+            key, reference = args.record_decision
+            if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,79}", key):
+                parser.error("invalid decision key")
+            if not reference.strip():
+                parser.error("supply a stable, non-secret decision reference")
+            state = read_state()
+            state.setdefault("_decisions", {})[key] = reference.strip()
+            write_state(state)
+        elif args.show or args.find:
+            print(json.dumps(list(matching_records(read_state(), args.show or args.find))))
         else:
             scan()
 

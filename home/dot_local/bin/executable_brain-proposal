@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Prepare a reviewed workspace branch. Git and Hermes handle the actual push."""
+
+import argparse
+from datetime import date
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shlex
+import subprocess
+import sys
+import tomllib
+
+HOME = Path.home()
+ROOT = HOME / ".hermes/state/proposals"
+
+
+def require(condition, message):
+    if not condition:
+        sys.exit("brain-proposal: " + message)
+
+
+def run(*args):
+    result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            stdin=subprocess.DEVNULL, timeout=120, text=True)
+    require(not result.returncode, f"{args[0]} failed. Inspect the proposal locally.")
+    return result.stdout.strip()
+
+
+def destination():
+    config = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "chezmoi/chezmoi.toml"
+    with config.open("rb") as stream:
+        data = tomllib.load(stream)["data"]
+    handle = data["agent_handle_github"]
+    workspace = HOME / "brain"
+    require(re.fullmatch(r"[A-Za-z0-9-]+", handle), "invalid account")
+    slug = f"{handle}/{workspace.name}"
+    origin = f"git@github.com:{slug}.git"
+    require(run("git", "-C", workspace, "remote", "get-url", "--all", "origin") == origin,
+            "unexpected workspace origin")
+    require(run("gh", "api", "user", "--jq", ".login") == handle, "unexpected GitHub account")
+    repo = json.loads(run("gh", "api", "repos/" + slug))
+    require(repo["full_name"] == slug and repo["private"] and repo["permissions"]["push"],
+            "expected the account's private workspace")
+    greeting = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "IdentityAgent=none",
+                               "-T", "git@github.com"], stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=30)
+    require(greeting.returncode == 1 and greeting.stderr.startswith(f"Hi {handle}! "),
+            "unexpected SSH account")
+    return origin, repo["default_branch"], f'{data["agent_name"]} <{data["agent_email"]}>'
+
+
+def allowed(path):
+    if path == "commitments.md":
+        return True
+    match = re.fullmatch(r"memory/(\d{4}-\d\d)/(\1-\d\d)\.md", path, re.ASCII)
+    return match and date.fromisoformat(match[2])
+
+
+def prepare(paths):
+    require(all(map(allowed, paths)), "only commitments and dated notes are eligible")
+    origin, base, identity = destination()
+    key = secrets.token_hex(12)
+    folder = ROOT / key
+    folder.mkdir(parents=True, mode=0o700)
+    checkout = folder / "checkout"
+    branch = "scheduled/" + key
+    require(branch != base, "refusing the default branch")
+    run("git", "clone", "--single-branch", "--no-tags", "--branch", base, origin, checkout)
+    run("git", "-C", checkout, "switch", "-c", branch)
+    info = dict(origin=origin, base=base, identity=identity, paths=sorted(set(paths)),
+                parent=run("git", "-C", checkout, "rev-parse", "HEAD"))
+    (folder / "scope.json").write_text(json.dumps(info))
+    # The hook receives Git's actual ref updates, including any extra refs.
+    hook = checkout / ".git/hooks/pre-push"
+    hook.write_text(f'#!/bin/sh\nexec "$HOME/.local/bin/brain-proposal" check {key} "$@"\n')
+    hook.chmod(0o700)
+    run("git", "-C", checkout, "config", "--local", "core.hooksPath", hook.parent)
+    print(json.dumps(dict(id=key, checkout=str(checkout), branch=branch)))
+
+
+def proposal(command, key, values):
+    require(re.fullmatch(r"[a-f0-9]{24}", key), "invalid id")
+    folder = ROOT / key
+    checkout = folder / "checkout"
+    info = json.loads((folder / "scope.json").read_text())
+    approved = folder / "approved"
+    ref = "refs/heads/scheduled/" + key
+
+    def git(*args):
+        return run("git", "-C", checkout, *args)
+
+    if command == "pending":
+        require(len(values) == 1 and values[0].strip(), "supply a non-secret reason")
+        try:
+            with (folder / "pending").open("x") as record:
+                record.write(values[0] + "\n")
+        except FileExistsError:
+            return
+        print(f"Retained proposal {key} in {checkout}. Review the pending reason there.")
+        return
+
+    if command == "check":
+        sha = approved.read_text()
+        require(values == ["origin", info["origin"]] and Path.cwd() == checkout
+                and not (folder / "pending").exists()
+                and sys.stdin.read().split() == [sha, sha, ref, "0" * 40],
+                "only the approved commit can create its new branch")
+        return
+
+    origin, base, identity = destination()
+    require((origin, base, identity) == (info["origin"], info["base"], info["identity"])
+            and git("remote", "get-url", "--all", "origin") == origin
+            and git("remote", "get-url", "--push", "--all", "origin") == origin
+            and git("config", "core.hooksPath") == str(checkout / ".git/hooks"),
+            "proposal destination changed")
+    if command == "verify":
+        sha = approved.read_text()
+        git("fetch", "--no-tags", "origin", ref)
+        require(git("rev-parse", "FETCH_HEAD") == sha, "remote differs from approved commit")
+        print("Verified", ref, sha)
+        return
+
+    require(not (folder / "pending").exists(), "pending work requires separate review")
+    sha = git("rev-parse", "HEAD")
+    require(values == [sha] and git("symbolic-ref", "HEAD") == ref
+            and git("show", "-s", "--format=%P", sha) == info["parent"]
+            and not git("status", "--porcelain", "--untracked-files=all"),
+            "expected one reviewed commit and a clean proposal")
+    require(git("show", "-s", "--format=%an <%ae>%n%cn <%ce>%n%G?", sha).splitlines()
+            == [identity, identity, "G"], "check the author, committer and SSH signature")
+    paths = git("diff", "--no-renames", "--name-only", info["parent"], sha).splitlines()
+    require(paths == info["paths"] and all(map(allowed, paths))
+            and all(git("ls-tree", sha, "--", path).startswith("100644 blob ") for path in paths),
+            "only reviewed regular note files can change")
+    git("fetch", "--no-tags", "origin", "refs/heads/" + base)
+    require(git("rev-parse", "FETCH_HEAD") == info["parent"], "upstream changed. Retain the proposal.")
+    with approved.open("x") as output:
+        output.write(sha)
+    print(shlex.join(["git", "-C", str(checkout), "push", "origin", f"{sha}:{ref}"]))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=["prepare", "approve", "verify", "pending", "check"])
+    parser.add_argument("values", nargs="+")
+    args = parser.parse_args()
+    os.umask(0o077)
+    if args.command == "prepare":
+        prepare(args.values)
+    else:
+        proposal(args.command, args.values[0], args.values[1:])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        sys.exit("brain-proposal: could not verify proposal. Preserve pending work for inspection.")

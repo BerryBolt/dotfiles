@@ -18,6 +18,11 @@
 
 set -euo pipefail
 
+scheduled_work="$(dirname "$0")/scheduled-work.sh"
+if [[ ${1:-} = --scheduled-work ]]; then
+  exec bash "$scheduled_work" recovery
+fi
+
 : "${CHEZMOI_AGENT_EMAIL:?set CHEZMOI_AGENT_EMAIL}"
 
 SUPPLIED_TOKEN=""
@@ -128,6 +133,8 @@ check "reapply restores the deleted CLI update script" \
   chezmoi-with-op apply --no-tty --force --exclude=scripts "$update_script"
 check "the restored CLI update script matches its previous content" \
   cmp "$WORK/update-agent-clis.sh" "$update_script"
+
+check "scheduled work survives recovery under the Hermes cron policy" bash "$scheduled_work" recovery
 
 echo "Final state"
 check "reapply succeeds without a supplied token" reapply
